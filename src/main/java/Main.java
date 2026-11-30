@@ -1,4 +1,5 @@
 import com.sun.net.httpserver.HttpServer;
+import config.ApplicationConfig;
 import io.micrometer.prometheusmetrics.PrometheusConfig;
 import io.micrometer.prometheusmetrics.PrometheusMeterRegistry;
 import model.Customer;
@@ -33,8 +34,9 @@ public class Main {
         System.out.println("Метрики: http://localhost:8081/metrics");
         System.out.println();
 
+        ApplicationConfig config = ApplicationConfig.load();
         OrderRepository repository = new OrderRepository();
-        OrderService orderService = new OrderService(repository, 100.0, prometheusRegistry);
+        OrderService orderService = new OrderService(repository, config, prometheusRegistry);
 
         Customer customer1 = new Customer(1, "Иванов", "Иван", "Иванович", "123", 10000.0);
         Customer customer2 = new Customer(1, "Дмитриев", "Дмитрий", "Дмитриевич", "321", 400.0);

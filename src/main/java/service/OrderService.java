@@ -1,24 +1,24 @@
 package service;
 
-import model.Customer;
-import model.Dish;
-import model.Order;
-import repository.IRepository;
-
-import java.util.List;
-
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
-
+import config.ApplicationConfig;
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+import model.Customer;
+import model.Dish;
+import model.Order;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import repository.IRepository;
+
+import java.util.List;
+import java.util.Objects;
 
 public class OrderService {
     private static final Logger logger = LoggerFactory.getLogger(OrderService.class);
 
     private final IRepository<Order> repository;
-    private final double minOrderPrice;
+    private final ApplicationConfig config;
 
     private final Counter totalOperationsCounter;
     private final Counter successOperationsCounter;
@@ -26,13 +26,14 @@ public class OrderService {
     private final Counter dishesOrderedCounter;
     private final Counter revenueCounter;
 
-    public OrderService(IRepository<Order> repository, double minOrderPrice) {
-        this(repository, minOrderPrice, new SimpleMeterRegistry());
+    public OrderService(IRepository<Order> repository, ApplicationConfig config) {
+        this(repository, config, new SimpleMeterRegistry());
     }
 
-    public OrderService(IRepository<Order> repository, double minOrderPrice, MeterRegistry meterRegistry) {
-        this.repository = repository;
-        this.minOrderPrice = minOrderPrice;
+    public OrderService(IRepository<Order> repository, ApplicationConfig config, MeterRegistry meterRegistry) {
+        this.repository = Objects.requireNonNull(repository, "repository не может быть null");
+        this.config = Objects.requireNonNull(config, "config не может быть null");
+        Objects.requireNonNull(meterRegistry, "meterRegistry не может быть null");
 
         this.totalOperationsCounter = Counter.builder("application_operations_total")
                 .description("Общее количество попыток оформления заказа")
@@ -63,36 +64,50 @@ public class OrderService {
             throw new IllegalArgumentException("Данные заказа заполнены неверно");
         }
 
-        double orderPrice = 0;
+        double dishesPrice = 0;
         for (Dish dish : dishes) {
-            orderPrice += dish.price;
+            dishesPrice += dish.price;
         }
 
-        if (orderPrice < minOrderPrice) {
+        double minOrderAmount = config.getMinOrderAmount();
+        if (dishesPrice < minOrderAmount) {
             errorOperationsCounter.increment();
-            logger.warn("Сумма заказа ({}) меньше, чем минимально допустимая ({}).", orderPrice, minOrderPrice);
+            logger.warn(
+                    "Отказ оформления заказа в окружении {}: сумма блюд ({}) меньше минимальной суммы заказа ({}).",
+                    config.getEnvironment(),
+                    dishesPrice,
+                    minOrderAmount);
             throw new IllegalArgumentException(
                     String.format(
-                            "Сумма заказа (%.2f) меньше допустимой минимальной суммы (%.2f)",
-                            orderPrice,
-                            minOrderPrice)
-                    );
-        }
-
-        if (customer.cash < orderPrice) {
-            errorOperationsCounter.increment();
-            logger.warn("Недостаточно средств у клиента {}. Баланс: {}, сумма заказа: {}", customer.id, customer.cash, orderPrice);
-            throw new IllegalArgumentException(
-                    String.format(
-                            "Не хватает средств (%.2f) для оплаты заказа на сумму %.2f",
-                            customer.cash,
-                            orderPrice)
+                            "Сумма блюд (%.2f) меньше допустимой минимальной суммы (%.2f)",
+                            dishesPrice,
+                            minOrderAmount)
             );
         }
 
-        customer.cash -= orderPrice;
+        double deliveryCost = config.getDeliveryCost();
+        double totalPrice = dishesPrice + deliveryCost;
+
+        if (customer.cash < totalPrice) {
+            errorOperationsCounter.increment();
+            logger.warn(
+                    "Недостаточно средств у клиента {}. Баланс: {}, итоговая сумма (блюда + доставка): {}",
+                    customer.id,
+                    customer.cash,
+                    totalPrice);
+            throw new IllegalArgumentException(
+                    String.format(
+                            "Не хватает средств (%.2f) для оплаты заказа на итоговую сумму %.2f (блюда %.2f + доставка %.2f)",
+                            customer.cash,
+                            totalPrice,
+                            dishesPrice,
+                            deliveryCost)
+            );
+        }
+
+        customer.cash -= totalPrice;
         int id = repository.getMaxId() + 1;
-        Order order = new Order(id, customer.id, dishes);
+        Order order = new Order(id, customer.id, dishes, deliveryCost);
 
         try {
             repository.add(order);
@@ -104,10 +119,54 @@ public class OrderService {
 
         successOperationsCounter.increment();
         dishesOrderedCounter.increment(dishes.size());
-        revenueCounter.increment(orderPrice);
-        logger.info("Заказ №{} успешно оформлен. Клиент: {}, сумма: {}", order.id, customer.id, order.price);
+        revenueCounter.increment(totalPrice);
+        logger.info(
+                "Заказ №{} успешно оформлен [env={}]. Клиент: {}, блюда: {}, доставка: {}, итого: {}",
+                order.id,
+                config.getEnvironment(),
+                customer.id,
+                order.dishesPrice,
+                order.deliveryCost,
+                order.price);
 
         return order;
+    }
+
+    public Order applyAdminPromoCode(Order order, Customer customer, String promoCode, String providedSecret) {
+        if (order == null || customer == null || promoCode == null || promoCode.isBlank()) {
+            throw new IllegalArgumentException("Параметры применения административного промокода заполнены неверно");
+        }
+        if (order.promoApplied) {
+            throw new IllegalStateException("Промокод уже применен к заказу №" + order.id);
+        }
+        if (!config.hasAdminPromoSecret()) {
+            logger.warn("Отказано в применении административного промокода к заказу №{}: секрет не задан", order.id);
+            throw new SecurityException("Административный секрет не настроен в окружении");
+        }
+        if (!config.isValidAdminSecret(providedSecret)) {
+            logger.warn("Отказано в применении административного промокода к заказу №{}: передан неверный секрет", order.id);
+            throw new SecurityException("Отказано: неверный секрет для административного промокода");
+        }
+
+        double discountPercent = config.getAdminPromoDiscount();
+        double discountAmount = order.price * (discountPercent / 100.0);
+        order.price -= discountAmount;
+        customer.cash += discountAmount;
+        order.promoApplied = true;
+        order.promoCode = promoCode.trim();
+
+        logger.info(
+                "Административный промокод '{}' ({}%) применен к заказу №{}. Итоговая стоимость: {}",
+                order.promoCode,
+                discountPercent,
+                order.id,
+                order.price);
+
+        return order;
+    }
+
+    public ApplicationConfig getConfig() {
+        return config;
     }
 
     public String testMethod() {
